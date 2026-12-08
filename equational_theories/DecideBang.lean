@@ -69,14 +69,58 @@ private partial def inferDecideFin (p : Expr) : MetaM Expr := do
     | _ => throwError "Unsupported proposition {p}"
 
 
+/--
+Selects the procedure used by `decideFin!`; only intended for benchmarking (see
+`scripts/benchmark_decide`). One of:
+* `decide-fin` (default): hand-built decidability instances, checked by the kernel;
+* `decide`: `decide` on the whole goal;
+* `decide-split`: `decide` on each conjunct of the goal separately;
+* `native-decide`: `native_decide` on the whole goal;
+* `native-decide-split`: `native_decide` on each conjunct of the goal separately.
+
+Set it from the command line with `lean -Dweak.decideFin.backend=<value>`.
+-/
+register_option decideFin.backend : String := {
+  defValue := "decide-fin"
+  descr := "procedure used by `decideFin!` \
+    (decide-fin, decide, decide-split, native-decide, native-decide-split)"
+}
+
+/-- Runs the tactic `tac` on each conjunct of the main goal `p₁ ∧ (p₂ ∧ … ∧ pₙ)`. -/
+private def evalOnConjs (tac : Syntax) : TacticM Unit := do
+  let mut g ← getMainGoal
+  let mut gs := #[]
+  repeat
+    let ty ← instantiateMVars (← g.getType)
+    unless ty.isAppOfArity ``And 2 do break
+    let a ← mkFreshExprSyntheticOpaqueMVar ty.appFn!.appArg!
+    let b ← mkFreshExprSyntheticOpaqueMVar ty.appArg!
+    g.assign (mkApp4 (mkConst ``And.intro) ty.appFn!.appArg! ty.appArg! a b)
+    gs := gs.push a.mvarId!
+    g := b.mvarId!
+  for conj in gs.push g do
+    setGoals [conj]
+    evalTactic tac
+  setGoals []
+
 /-!
 Like `decide!`, but only supports goals that are conjunctions of (possibly negations of) goals
 of the form `∀ (x … z : Fin n), lhs = rhs`.
 
 Using type class synthesis to infer the decidability instances can be very slow, slower than the
 actual proof checking, so this tactic constructs the instances very directly.
+
+The `decideFin.backend` option replaces this procedure by a standard one, for benchmarking.
 -/
 elab "decideFin!" : tactic => do
+  match decideFin.backend.get (← getOptions) with
+  | "decide-fin" => pure ()
+  | "decide" => evalTactic (← `(tactic| decide)); return
+  | "decide-split" => evalOnConjs (← `(tactic| decide)); return
+  | "native-decide" => evalTactic (← `(tactic| native_decide)); return
+  | "native-decide-split" => evalOnConjs (← `(tactic| native_decide)); return
+  | b => throwError "unknown decideFin.backend '{b}'; expected one of decide-fin, decide, \
+      decide-split, native-decide, native-decide-split"
   closeMainGoalUsing `decideFin fun expectedType _ => do
     let expectedType ← preprocessPropToDecide expectedType
     let expectedTypes := splitConjs expectedType
